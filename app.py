@@ -2,6 +2,7 @@ import base64, hashlib, hmac, io, json, os, re, secrets, sqlite3, urllib.parse, 
 from contextlib import contextmanager
 from datetime import datetime
 import streamlit as st
+import streamlit.components.v1 as components
 
 try:
     import qrcode
@@ -37,7 +38,7 @@ def verify_pwd(pwd: str, stored: str) -> bool:
         except Exception: return False
     return hmac.compare_digest(hashlib.sha256(str(pwd).strip().encode()).hexdigest(), stored)
 
-# --- Database Adapter (SQLite + PostgreSQL/Supabase) ---
+# --- Database Adapter ---
 class DualCur:
     def __init__(self, cur, pg): self._c, self._pg, self.lastrowid, self.rowcount = cur, pg, None, 0
     def execute(self, sql: str, params=()):
@@ -108,6 +109,9 @@ def init_db():
         if not c.execute("SELECT value FROM app_settings WHERE key='init_v2'").fetchone():
             for k, v in [("init_v2", "1"), ("admin_upi", "scriptmandi@upi"), ("admin_whatsapp", "9876543210"), ("commission_rate", "15"), ("admin_pass_hash", ""), ("razorpay_key_id", ""), ("razorpay_key_secret", "")]:
                 c.execute("INSERT OR IGNORE INTO app_settings (key,value) VALUES (?,?)", (k, v))
+        # Demo item ताकि बाज़ार खाली न दिखे और अंदर का रेट/कंटेंट तुरंत चेक हो सके
+        if not c.execute("SELECT id FROM scripts LIMIT 1").fetchone():
+            c.execute("INSERT INTO scripts (seller_id,item_type,subject,title,author,category,price,preview,full_content,content_hash,seller_whatsapp,seller_upi,status,created_at) VALUES (0,'Script','माइक्रो-ड्रामा','गरीब किसान का ईमान (डेमो स्क्रिप्ट)','Script Mandi Team','माइक्रो-ड्रामा',49,'सीन 1: गाँव की पगडंडी पर एक बुज़ुर्ग किसान थैला लेकर जा रहा है...','सीन 1: गाँव की पगडंडी पर एक बुज़ुर्ग किसान थैला लेकर जा रहा है।\nसीन 2: रास्ते में उसे हीरों से भरा बटुआ मिलता है, जिसे वह मालिक को लौटा देता है।','demo_hash_1','9876543210','scriptmandi@upi','approved',?)", (now_str(),))
 
 # --- Payment, QR & Order Approval ---
 def make_qr(upi: str, amt: int, note: str):
@@ -123,14 +127,14 @@ def rzp_link(amt: int, desc: str, name: str, phone: str, ref_id: str, kid: str, 
     pl = {"amount": int(amt) * 100, "currency": "INR", "description": desc[:150], "reference_id": ref_id[:40], "customer": {"name": name[:60], "contact": f"+91{clean_phone(phone)}"}}
     auth = base64.b64encode(f"{kid}:{ksec}".encode()).decode()
     try:
-        req = urllib.request.Request("https://api.razorpay.com/v1/payment_links", data=json.dumps(pl).encode(), headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"}, method="POST")
+        req = urllib.request.Request("https://razorpay.com", data=json.dumps(pl).encode(), headers={"Authorization": f"Basic {auth}", "Content-Type": "application/json"}, method="POST")
         with urllib.request.urlopen(req, timeout=10) as r: return True, json.loads(r.read().decode())
     except Exception as e: return False, str(e)
 
 def rzp_check(plink_id: str, kid: str, ksec: str):
     auth = base64.b64encode(f"{kid}:{ksec}".encode()).decode()
     try:
-        req = urllib.request.Request(f"https://api.razorpay.com/v1/payment_links/{plink_id}", headers={"Authorization": f"Basic {auth}"})
+        req = urllib.request.Request(f"https://razorpay.com{plink_id}", headers={"Authorization": f"Basic {auth}"})
         with urllib.request.urlopen(req, timeout=10) as r: return True, json.loads(r.read().decode())
     except Exception as e: return False, {"error": str(e)}
 
@@ -142,8 +146,9 @@ def approve_order_db(oid: int, new_utr: str = "") -> str:
         if new_utr: c.execute("UPDATE orders SET payment_status='approved',unlock_code=?,approved_at=?,utr_number=? WHERE id=?", (code, now_str(), new_utr, oid))
         else: c.execute("UPDATE orders SET payment_status='approved',unlock_code=?,approved_at=? WHERE id=?", (code, now_str(), oid))
         c.execute("UPDATE scripts SET unlocks_count=unlocks_count+1 WHERE id=?", (int(o["script_id"]),))
-        c.execute("UPDATE sm_users SET wallet_balance=wallet_balance+? WHERE id=?", (int(o["seller_earning"]), int(o["seller_id"])))
-        c.execute("INSERT INTO wallet_ledger (user_id,tx_type,amount,note,created_at) VALUES (?,'credit',?,?,?)", (int(o["seller_id"]), int(o["seller_earning"]), f"Sale: {o['script_title'][:30]} (#{oid})", now_str()))
+        if int(o["seller_id"]) > 0:
+            c.execute("UPDATE sm_users SET wallet_balance=wallet_balance+? WHERE id=?", (int(o["seller_earning"]), int(o["seller_id"])))
+            c.execute("INSERT INTO wallet_ledger (user_id,tx_type,amount,note,created_at) VALUES (?,'credit',?,?,?)", (int(o["seller_id"]), int(o["seller_earning"]), f"Sale: {o['script_title'][:30]} (#{oid})", now_str()))
     return code
 
 def save_file(folder: str, data: bytes, ext: str) -> str:
@@ -157,23 +162,24 @@ def load_file(rel: str):
         with open(os.path.join(UPLOAD_DIR, rel), "rb") as f: return f.read()
     return None
 
-# --- Initialize DB & Secrets ---
 try:
     if "DATABASE_URL" in st.secrets and not PG_URL: PG_URL = str(st.secrets["DATABASE_URL"]).strip()
 except Exception: pass
 init_db()
 
-# --- Black & Red Professional Theme ---
+# --- Black & Red Theme + Auto-Zoom & None Fix ---
 st.markdown("""
 <style>
-#MainMenu, header, footer, [data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stSidebar"] { display: none !important; }
+#MainMenu, header, footer, [data-testid="stHeader"], [data-testid="stToolbar"], [data-testid="stSidebar"], [data-testid="stDecoration"] { display: none !important; }
+html, body { touch-action: manipulation; overflow-x: hidden; }
+input, select, textarea, button, [data-baseweb="select"] { font-size: 16px !important; }
 .stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] { background-color: #090909 !important; color: #F5F5F5 !important; }
-.block-container { max-width: 680px !important; padding: 1rem 0.9rem 3rem 0.9rem !important; }
+.block-container { max-width: 680px !important; padding: 0.6rem 0.8rem 3rem 0.8rem !important; }
 .sm-banner {
     background: #000000; border: 2px solid #E50914; border-radius: 14px;
-    padding: 1rem 1.1rem; margin-bottom: 0.9rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;
+    padding: 0.9rem 1rem; margin-bottom: 0.7rem; display: flex; justify-content: space-between; align-items: center; flex-wrap: wrap; gap: 0.5rem;
 }
-.sm-title { font-size: 2rem; font-weight: 900; letter-spacing: 1px; margin: 0; color: #FFFFFF; }
+.sm-title { font-size: 1.85rem; font-weight: 900; letter-spacing: 1px; margin: 0; color: #FFFFFF; }
 .sm-title span { color: #E50914; }
 .sm-wallet-box {
     background: linear-gradient(135deg, #1A0505, #0D0D0D); border: 1.5px solid #E50914;
@@ -186,16 +192,24 @@ st.markdown("""
 .sm-badge-dark { background: #222222; color: #F5F5F5; border: 1px solid #444; }
 div.stButton > button[kind="primary"], div[data-testid="stFormSubmitButton"] > button {
     background-color: #E50914 !important; color: #FFFFFF !important; border: none !important;
-    border-radius: 8px !important; font-weight: 700 !important;
+    border-radius: 8px !important; font-weight: 700 !important; min-height: 42px !important;
 }
 div.stButton > button[kind="secondary"] {
     background-color: #161616 !important; color: #FFFFFF !important;
-    border: 1px solid #E50914 !important; border-radius: 8px !important; font-weight: 600 !important;
+    border: 1px solid #E50914 !important; border-radius: 8px !important; font-weight: 600 !important; min-height: 42px !important;
 }
 </style>
 """, unsafe_allow_html=True)
 
-for k, v in {"uid": None, "nav": "🏠 Home", "open_id": None, "unlocked": {}, "is_admin": False}.items():
+# Prevent mobile pinch/focus zoom via viewport
+components.html("""
+<script>
+const meta = window.parent.document.querySelector('meta[name="viewport"]');
+if (meta) { meta.setAttribute('content', 'width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no'); }
+</script>
+""", height=0)
+
+for k, v in {"uid": None, "nav": "🏠 Home", "open_id": None, "unlocked": {}, "is_admin": False, "scroll_down": False}.items():
     if k not in st.session_state: st.session_state[k] = v
 
 user = None
@@ -207,7 +221,7 @@ COMM_RATE = int(get_set("commission_rate", "15") or 15)
 RZP_ID = os.getenv("RAZORPAY_KEY_ID") or get_set("razorpay_key_id")
 RZP_SEC = os.getenv("RAZORPAY_KEY_SECRET") or get_set("razorpay_key_secret")
 
-# --- Top Bold Header + Wallet Balance ---
+# --- Top Banner ---
 bal_txt = f"💰 Wallet: ₹{user['wallet_balance']}" if user else "🔐 Login / Register"
 st.markdown(f"""
 <div class="sm-banner">
@@ -221,20 +235,26 @@ st.markdown(f"""
 </div>
 """, unsafe_allow_html=True)
 
-# --- Clean 5-Button Navigation Bar (Home, Create +, Library, Wallet, Admin) ---
+# --- Navigation Buttons ---
 nav_cols = st.columns(5)
 nav_items = [("🏠 Home", "🏠 Home"), ("➕ Create", "➕ Create"), ("📚 Library", "📚 Library"), ("👛 Wallet", "👛 Wallet"), ("🛡️ Admin", "🛡️ Admin")]
 for idx, (lbl, val) in enumerate(nav_items):
-    if nav_cols[idx].button(lbl, key=f"nav_{idx}", type=("primary" if st.session_state.nav == val else "secondary"), use_container_width=True):
-        st.session_state.nav = val
-        if val != "🏠 Home": st.session_state.open_id = None
-        st.rerun()
+    with nav_cols[idx]:
+        if st.button(lbl, key=f"nav_{idx}", type=("primary" if st.session_state.nav == val else "secondary"), use_container_width=True):
+            st.session_state.nav = val
+            st.session_state.scroll_down = True
+            if val != "🏠 Home": st.session_state.open_id = None
+            st.rerun()
 
-st.divider()
+st.markdown('<div id="content-anchor"></div>', unsafe_allow_html=True)
+if st.session_state.scroll_down:
+    st.session_state.scroll_down = False
+    components.html("""<script>const el = window.parent.document.getElementById('content-anchor'); if(el){el.scrollIntoView({behavior:'smooth'});}</script>""", height=0)
+
 pg = st.session_state.nav
 
 # =========================================================
-# 1. HOME (Script & eBook Store + Direct Payment)
+# 1. HOME
 # =========================================================
 if pg == "🏠 Home":
     if st.session_state.open_id:
@@ -282,286 +302,4 @@ if pg == "🏠 Home":
                                                     (sid, item["title"], item["item_type"], item["seller_id"], item["author"], item["seller_whatsapp"], item["seller_upi"], user["id"], user["name"], user["whatsapp"], f"WAL-{secrets.token_hex(5).upper()}", int(item["price"]), comm, earn, now_str()))
                                 approve_order_db(oid)
                                 st.session_state.unlocked[sid] = user["name"]
-                                st.success("🎉 पेमेंट सफल! अब ऊपर पूरा कंटेंट पढ़ें/डाउनलोड करें।"); st.rerun()
-                with pt2:
-                    qrb, uri = make_qr(ADM_UPI, item["price"], f"SM_{sid}")
-                    c1, c2 = st.columns([1, 1.6])
-                    if qrb: c1.image(qrb, caption=f"₹{item['price']} स्कैन करें", width=170)
-                    else: c1.link_button("📱 UPI ऐप खोलें", uri)
-                    c1.markdown(f"**UPI:** `{ADM_UPI}`")
-                    with c2.form("upi_buy_f", clear_on_submit=True):
-                        bn = st.text_input("नाम*", value=(user["name"] if user else ""))
-                        bw = st.text_input("10 अंकों का WhatsApp*", value=(user["whatsapp"] if user else ""))
-                        bu = st.text_input("12 अंकों का UTR नंबर*", placeholder="412589632145")
-                        if st.form_submit_button("✅ पेमेंट प्रूफ सबमिट करें", type="primary"):
-                            cw = clean_phone(bw); utr_c = re.sub(r"\s+", "", bu)
-                            if not (bn.strip() and len(cw) == 10 and re.match(r"^\d{12}$", utr_c)):
-                                st.error("⚠️ सही नाम, 10 अंकों का नंबर और 12 अंकों का UTR डालें।")
-                            else:
-                                comm = int(round(item["price"] * COMM_RATE / 100.0))
-                                try:
-                                    with db_session() as c:
-                                        oid = db_insert(c, "INSERT INTO orders (script_id,script_title,item_type,seller_id,seller_name,seller_whatsapp,seller_upi,buyer_id,buyer_name,buyer_whatsapp,utr_number,payment_method,amount,commission_amount,seller_earning,payment_status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'upi',?,?,?,'pending',?)",
-                                                        (sid, item["title"], item["item_type"], item["seller_id"], item["author"], item["seller_whatsapp"], item["seller_upi"], user["id"] if user else None, bn.strip(), cw, utr_c, int(item["price"]), comm, int(item["price"] - comm), now_str()))
-                                    st.success(f"🎉 ऑर्डर `#{oid}` सबमिट! एडमिन अप्रूव करते ही Library में अनलॉक कोड मिल जाएगा।")
-                                except Exception:
-                                    st.error("❌ यह UTR नंबर पहले ही इस्तेमाल हो चुका है।")
-                with pt3:
-                    if RZP_ID and RZP_SEC:
-                        with st.form("rzp_b_f"):
-                            rn = st.text_input("नाम*", value=(user["name"] if user else ""))
-                            rw = st.text_input("10 अंकों का WhatsApp*", value=(user["whatsapp"] if user else ""))
-                            if st.form_submit_button("💳 Razorpay पेमेंट लिंक बनाएं", type="primary"):
-                                cw = clean_phone(rw)
-                                if rn.strip() and len(cw) == 10:
-                                    comm = int(round(item["price"] * COMM_RATE / 100.0))
-                                    with db_session() as c:
-                                        oid = db_insert(c, "INSERT INTO orders (script_id,script_title,item_type,seller_id,seller_name,seller_whatsapp,seller_upi,buyer_id,buyer_name,buyer_whatsapp,utr_number,payment_method,amount,commission_amount,seller_earning,payment_status,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,'razorpay',?,?,?,'pending',?)",
-                                                        (sid, item["title"], item["item_type"], item["seller_id"], item["author"], item["seller_whatsapp"], item["seller_upi"], user["id"] if user else None, rn.strip(), cw, f"RZP-{secrets.token_hex(4).upper()}", int(item["price"]), comm, int(item["price"] - comm), now_str()))
-                                    ok, ld = rzp_link(item["price"], item["title"], rn.strip(), cw, f"SM_{oid}", RZP_ID, RZP_SEC)
-                                    if ok and ld.get("short_url"):
-                                        with db_session() as c: c.execute("UPDATE orders SET gateway_order_id=? WHERE id=?", (ld["id"], oid))
-                                        st.session_state["rzp_wait"] = (oid, ld["id"], ld["short_url"], rn.strip())
-                                    else: st.error(f"त्रुटि: {ld}")
-                        if st.session_state.get("rzp_wait"):
-                            roid, rpl, rurl, rbn = st.session_state["rzp_wait"]
-                            st.link_button("🔗 Pay Now on Razorpay", rurl, type="primary")
-                            if st.button("🔄 पेमेंट वेरिफाई करें"):
-                                okc, fd = rzp_check(rpl, RZP_ID, RZP_SEC)
-                                if okc and fd.get("status") == "paid":
-                                    pid = (fd.get("payments") or [{}])[0].get("payment_id") or rpl
-                                    approve_order_db(roid, pid); st.session_state.unlocked[sid] = rbn; st.session_state.pop("rzp_wait", None); st.rerun()
-                                else: st.warning(f"स्टेटस: {fd.get('status', 'pending')}")
-                    st.write("---")
-                    uc_ph = st.text_input("10 अंकों का मोबाइल (अनलॉक कोड हेतु):", value=(user["whatsapp"] if user else ""))
-                    uc_cd = st.text_input("अनलॉक कोड:", placeholder="SM-XXXXXX")
-                    if st.button("🔑 कोड से अनलॉक करें"):
-                        with db_session() as c:
-                            vo = c.execute("SELECT buyer_name FROM orders WHERE script_id=? AND buyer_whatsapp=? AND unlock_code=? AND payment_status='approved'", (sid, clean_phone(uc_ph), uc_cd.strip().upper())).fetchone()
-                        if vo: st.session_state.unlocked[sid] = vo["buyer_name"]; st.rerun()
-                        else: st.error("❌ मोबाइल या कोड गलत है।")
-    else:
-        c1, c2, c3 = st.columns([1.2, 1.2, 1.6])
-        tf = c1.selectbox("प्रकार", ["सभी", "Script", "eBook"])
-        sf = c2.selectbox("विषय", ["सभी"] + SUBJECTS)
-        qf = c3.text_input("🔍 खोजें...", placeholder="शीर्षक या लेखक")
-        with db_session() as c:
-            sql = "SELECT * FROM scripts WHERE status='approved'"
-            pr = []
-            if tf != "सभी": sql += " AND item_type=?"; pr.append(tf)
-            if sf != "सभी": sql += " AND subject=?"; pr.append(sf)
-            if qf.strip(): lk = f"%{qf.strip()}%"; sql += " AND (title LIKE ? OR preview LIKE ? OR author LIKE ?)"; pr.extend([lk, lk, lk])
-            rows = c.execute(sql + " ORDER BY id DESC", pr).fetchall()
-        if not rows:
-            st.info("अभी बाज़ार खाली है। **➕ Create** से अपनी पहली Script या eBook डालें!")
-        for r in rows:
-            with st.container(border=True):
-                c1, c2 = st.columns([3.2, 1])
-                c1.markdown(f"<span class='sm-badge'>{'📘 eBook' if r['item_type']=='eBook' else '🎬 Script'}</span><span class='sm-badge sm-badge-dark'>{r['subject']}</span>", unsafe_allow_html=True)
-                c1.markdown(f"### {r['title']}")
-                c1.caption(f"✍️ {r['author']} | 🔓 {r['unlocks_count']} बार अनलॉक")
-                c2.markdown(f"<h2 style='text-align:right;color:#E50914;margin:0;'>₹{r['price']}</h2>", unsafe_allow_html=True)
-                st.write(r["preview"][:180] + ("..." if len(r["preview"]) > 180 else ""))
-                if st.button("🔓 खरीदें / पूरा पढ़ें ➡️", key=f"open_{r['id']}", type="primary", use_container_width=True):
-                    st.session_state.open_id = int(r["id"]); st.rerun()
-
-# =========================================================
-# 2. CREATE + (Script और eBook दोनों अपलोड करने का पेज)
-# =========================================================
-elif pg == "➕ Create":
-    st.markdown("## ➕ नई Script या eBook अपलोड करें")
-    if not user:
-        st.warning("अपलोड करने के लिए पहले **👛 Wallet** टैब में जाकर Login / Register करें।")
-    else:
-        st.info(f"✍️ लेखक: **{user['name']}** | कमाई प्रति बिक्री: **{100 - COMM_RATE}%** सीधे आपके Wallet में!")
-        with st.form("create_item_f", clear_on_submit=True):
-            c1, c2 = st.columns(2)
-            itype = c1.radio("क्या अपलोड करना है?*", ["Script", "eBook"], horizontal=True)
-            isub = c2.selectbox("विषय / Subject*", SUBJECTS)
-            ititle = st.text_input("शीर्षक / Title*", placeholder="जैसे: गरीब किसान का सच / सफलता के 10 नियम")
-            iprice = st.number_input("कीमत (₹)*", 10, 50000, 99, 10)
-            iprev = st.text_area("मुफ्त सैंपल (Preview - जो सबको दिखेगा)*", height=90)
-            icontent = st.text_area("पूरी Script या eBook का टेक्स्ट (पेमेंट के बाद खुलेगा)*", height=180)
-            u_cov = st.file_uploader("कवर फोटो (वैकल्पिक, PNG/JPG)", type=["png", "jpg", "jpeg"])
-            u_pdf = st.file_uploader("eBook PDF फाइल (वैकल्पिक, eBook के लिए)", type=["pdf"])
-            upi_in = st.text_input("आपकी UPI ID (कमाई निकालने हेतु)*", value=user["upi_id"] or "")
-            if st.form_submit_button("🚀 अभी सबमिट करें", type="primary", use_container_width=True):
-                if not (ititle.strip() and iprev.strip() and len(icontent.strip()) >= 30 and upi_in.strip()):
-                    st.error("⚠️ कृपया Title, Preview, UPI ID और कम से कम 30 अक्षरों का Content भरें।")
-                else:
-                    cp = save_file("covers", u_cov.getvalue(), "png") if u_cov else ""
-                    pp = save_file("pdfs", u_pdf.getvalue(), "pdf") if u_pdf else ""
-                    ch = hashlib.sha256(icontent.strip().lower().encode()).hexdigest()
-                    with db_session() as c:
-                        c.execute("UPDATE sm_users SET upi_id=? WHERE id=?", (upi_in.strip(), user["id"]))
-                        nid = db_insert(c, "INSERT INTO scripts (seller_id,item_type,subject,title,author,category,price,preview,full_content,content_hash,seller_whatsapp,seller_upi,status,cover_path,pdf_path,created_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,'pending',?,?,?)",
-                                        (user["id"], itype, isub, ititle.strip(), user["name"], isub, int(iprice), iprev.strip(), icontent.strip(), ch, user["whatsapp"], upi_in.strip(), cp, pp, now_str()))
-                    st.success(f"🎉 आपकी {itype} `#{nid}` सबमिट हो गई! Admin अप्रूवल के बाद Home पर लाइव दिखेगी।")
-
-# =========================================================
-# 3. LIBRARY (मेरी खरीदी Scripts, eBooks व ऑर्डर स्टेटस)
-# =========================================================
-elif pg == "📚 Library":
-    st.markdown("## 📚 मेरी Library और ऑर्डर स्टेटस")
-    if user:
-        with db_session() as c:
-            my_o = c.execute("SELECT o.*, s.full_content, s.pdf_path FROM orders o LEFT JOIN scripts s ON o.script_id=s.id WHERE o.buyer_id=? OR o.buyer_whatsapp=? ORDER BY o.id DESC", (user["id"], user["whatsapp"])).fetchall()
-        if not my_o:
-            st.info("आपने अभी तक कोई Script या eBook नहीं खरीदी है।")
-        for o in my_o:
-            with st.container(border=True):
-                st.markdown(f"**#{o['id']} — {o['script_title']}** (`{o['item_type']}` | ₹{o['amount']}) | स्टेटस: **{o['payment_status'].upper()}**")
-                if o["payment_status"] == "approved":
-                    st.success(f"✅ अनलॉक कोड: `{o['unlock_code']}`")
-                    if o["full_content"]:
-                        with st.expander("📖 पढ़ें / डाउनलोड करें"):
-                            st.text_area("कंटेंट:", o["full_content"], height=200, key=f"lib_{o['id']}")
-                            st.download_button("⬇️ .txt डाउनलोड", o["full_content"], f"ScriptMandi_{o['script_id']}.txt", key=f"ldt_{o['id']}")
-                            pdf_b = load_file(o["pdf_path"])
-                            if pdf_b: st.download_button("📕 PDF डाउनलोड", pdf_b, f"Book_{o['script_id']}.pdf", key=f"ldp_{o['id']}")
-    else:
-        st.info("बिना लॉगिन किए अपना ऑर्डर खोजने के लिए 10-अंकों का WhatsApp नंबर डालें:")
-        tr_w = st.text_input("WhatsApp नंबर:")
-        if st.button("🔍 खोजें", type="primary") and clean_phone(tr_w):
-            with db_session() as c: found = c.execute("SELECT * FROM orders WHERE buyer_whatsapp=? ORDER BY id DESC", (clean_phone(tr_w),)).fetchall()
-            for o in found:
-                st.write(f"• **#{o['id']} {o['script_title']}** (₹{o['amount']}) — `{o['payment_status'].upper()}` | कोड: `{o['unlock_code'] or '-'}`")
-
-# =========================================================
-# 4. WALLET & LOGIN (अकाउंट, बैलेंस, Add Money, Withdraw)
-# =========================================================
-elif pg == "👛 Wallet":
-    if not user:
-        st.markdown("## 🔐 Login या नया अकाउंट बनाएं")
-        t1, t2 = st.tabs(["🔑 Login", "🆕 Register"])
-        with t1:
-            with st.form("lg_f"):
-                lw, lp = st.text_input("10 अंकों का WhatsApp नंबर*"), st.text_input("पासवर्ड*", type="password")
-                if st.form_submit_button("Login करें", type="primary", use_container_width=True):
-                    cw = clean_phone(lw)
-                    with db_session() as c: urow = c.execute("SELECT * FROM sm_users WHERE whatsapp=?", (cw,)).fetchone()
-                    if urow and verify_pwd(lp, urow["password_hash"]):
-                        st.session_state.uid = int(urow["id"]); st.rerun()
-                    else: st.error("❌ नंबर या पासवर्ड गलत है।")
-        with t2:
-            with st.form("rg_f", clear_on_submit=True):
-                rn, rw, rm, ru = st.text_input("पूरा नाम*"), st.text_input("10 अंकों का WhatsApp*"), st.text_input("ईमेल (वैकल्पिक)"), st.text_input("UPI ID (कमाई हेतु, वैकल्पिक)")
-                rp = st.text_input("नया पासवर्ड (कम से कम 6 अक्षर)*", type="password")
-                if st.form_submit_button("✅ अकाउंट बनाएं", type="primary", use_container_width=True):
-                    cw = clean_phone(rw)
-                    if not (rn.strip() and len(cw) == 10 and len(rp.strip()) >= 6):
-                        st.error("⚠️ सही नाम, 10 अंकों का WhatsApp और कम से कम 6 अक्षरों का पासवर्ड डालें।")
-                    else:
-                        try:
-                            with db_session() as c:
-                                nid = db_insert(c, "INSERT INTO sm_users (name,whatsapp,email,upi_id,password_hash,wallet_balance,created_at) VALUES (?,?,?,?,?,0,?)",
-                                                (rn.strip(), cw, rm.strip(), ru.strip(), hash_pwd(rp), now_str()))
-                            st.session_state.uid = nid; st.success("🎉 अकाउंट बन गया!"); st.rerun()
-                        except Exception: st.error("❌ यह WhatsApp नंबर पहले से रजिस्टर्ड है।")
-    else:
-        st.markdown(f"""
-        <div class="sm-wallet-box">
-            <div style="font-size:0.85rem;color:#B3B3B3;">नमस्ते, <b style="color:#FFF;">{user['name']}</b> ({user['whatsapp']})</div>
-            <div style="font-size:2.1rem;font-weight:900;color:#FFFFFF;margin:0.2rem 0;">₹{user['wallet_balance']}</div>
-            <div style="font-size:0.8rem;color:#E50914;font-weight:700;">उपलब्ध Wallet Balance (Script & eBook कमाई / Top-up)</div>
-        </div>
-        """, unsafe_allow_html=True)
-        if st.button("🚪 Logout"): st.session_state.uid = None; st.rerun()
-
-        wt1, wt2, wt3, wt4 = st.tabs(["➕ Add Money", "💸 Withdraw", "📜 Passbook", "📚 My Uploads"])
-        with wt1:
-            amt_add = st.number_input("Wallet में कितना ₹ जोड़ना है?", 10, 50000, 100, 50)
-            qrb, _ = make_qr(ADM_UPI, int(amt_add), f"SM_TOPUP_{user['id']}")
-            if qrb: st.image(qrb, width=160)
-            st.markdown(f"**Admin UPI:** `{ADM_UPI}`")
-            with st.form("add_m_f", clear_on_submit=True):
-                utr_t = st.text_input("पेमेंट के बाद 12-अंकों का UTR डालें*")
-                if st.form_submit_button("✅ Top-up सबमिट करें", type="primary"):
-                    if not re.match(r"^\d{12}$", utr_t.strip()): st.error("⚠️ सही 12-अंकों का UTR डालें।")
-                    else:
-                        with db_session() as c: c.execute("INSERT INTO wallet_requests (user_id,user_name,user_whatsapp,req_type,amount,upi_or_utr,created_at) VALUES (?,?,?,'topup',?,?,?)", (user["id"], user["name"], user["whatsapp"], int(amt_add), utr_t.strip(), now_str()))
-                        st.success("✅ Top-up अनुरोध भेज दिया गया! Admin अप्रूव होते ही Wallet Balance बढ़ जाएगा।")
-        with wt2:
-            with st.form("wd_f", clear_on_submit=True):
-                w_amt = st.number_input("निकालने की राशि ₹*", 10, max(10, int(user["wallet_balance"])), min(100, max(10, int(user["wallet_balance"]))))
-                w_upi = st.text_input("आपकी UPI ID*", value=user["upi_id"] or "")
-                if st.form_submit_button("💸 बैंक/UPI में निकालें", type="primary"):
-                    if user["wallet_balance"] < w_amt or not w_upi.strip(): st.error("❌ अपर्याप्त बैलेंस या खाली UPI ID।")
-                    else:
-                        with db_session() as c:
-                            cur = c.execute("UPDATE sm_users SET wallet_balance=wallet_balance-? WHERE id=? AND wallet_balance>=?", (int(w_amt), user["id"], int(w_amt)))
-                            if cur.rowcount == 1:
-                                c.execute("INSERT INTO wallet_requests (user_id,user_name,user_whatsapp,req_type,amount,upi_or_utr,created_at) VALUES (?,?,?,'withdraw',?,?,?)", (user["id"], user["name"], user["whatsapp"], int(w_amt), w_upi.strip(), now_str()))
-                                c.execute("INSERT INTO wallet_ledger (user_id,tx_type,amount,note,created_at) VALUES (?,'debit',?,?,?)", (user["id"], -int(w_amt), f"Withdraw to {w_upi.strip()}", now_str()))
-                        st.success("✅ विड्रॉल रिक्वेस्ट दर्ज!"); st.rerun()
-        with wt3:
-            with db_session() as c: ldg = c.execute("SELECT * FROM wallet_ledger WHERE user_id=? ORDER BY id DESC LIMIT 20", (user["id"],)).fetchall()
-            if not ldg: st.info("अभी कोई लेन-देन नहीं है।")
-            for x in ldg: st.write(f"• `{x['tx_type'].upper()}` **₹{x['amount']}** — {x['note']} ({x['created_at']})")
-        with wt4:
-            with db_session() as c: mys = c.execute("SELECT * FROM scripts WHERE seller_id=? ORDER BY id DESC", (user["id"],)).fetchall()
-            for ms in mys: st.write(f"• **#{ms['id']} {ms['title']}** (`{ms['item_type']}` | ₹{ms['price']}) — `{ms['status'].upper()}` | Unlocks: {ms['unlocks_count']}")
-
-# =========================================================
-# 5. ADMIN PANEL (पेमेंट, स्क्रिप्ट, ई-बुक और वॉलेट अप्रूवल)
-# =========================================================
-else:
-    st.markdown("## 🛡️ Admin Control Panel")
-    if not st.session_state.is_admin:
-        sh = get_set("admin_pass_hash", "")
-        with st.form("adm_l"):
-            ap = st.text_input("Admin Password" + (" (पहली बार नया पासवर्ड सेट करें)" if not sh else ""), type="password")
-            if st.form_submit_button("🔐 Admin Login", type="primary"):
-                if not sh and len(ap.strip()) >= 6: set_set("admin_pass_hash", hash_pwd(ap)); st.session_state.is_admin = True; st.rerun()
-                elif sh and verify_pwd(ap, sh): st.session_state.is_admin = True; st.rerun()
-                else: st.error("❌ गलत पासवर्ड (नया पासवर्ड कम से कम 6 अक्षर का हो)।")
-    else:
-        if st.button("🚪 Admin Logout"): st.session_state.is_admin = False; st.rerun()
-        at1, at2, at3, at4 = st.tabs(["🔔 Orders", "📝 Scripts/eBooks", "💰 Wallet Req", "⚙️ Settings"])
-        with db_session() as c:
-            po = c.execute("SELECT * FROM orders WHERE payment_status='pending' ORDER BY id DESC").fetchall()
-            ps = c.execute("SELECT * FROM scripts WHERE status='pending' ORDER BY id DESC").fetchall()
-            pw = c.execute("SELECT * FROM wallet_requests WHERE status='pending' ORDER BY id DESC").fetchall()
-        with at1:
-            if not po: st.info("कोई पेंडिंग ऑर्डर नहीं।")
-            for o in po:
-                c1, c2 = st.columns([3, 1.2])
-                c1.write(f"**#{o['id']} {o['script_title']}** (₹{o['amount']}) | {o['buyer_name']} (`{o['buyer_whatsapp']}`) | UTR: `{o['utr_number']}`")
-                if c2.button("✅ Approve", key=f"ao_{o['id']}", type="primary"): approve_order_db(int(o["id"])); st.rerun()
-                if c2.button("❌ Reject", key=f"ro_{o['id']}"):
-                    with db_session() as c: c.execute("UPDATE orders SET payment_status='rejected' WHERE id=?", (int(o["id"]),))
-                    st.rerun()
-        with at2:
-            if not ps: st.info("कोई पेंडिंग Script/eBook नहीं।")
-            for s in ps:
-                with st.container(border=True):
-                    st.write(f"**#{s['id']} {s['title']}** (`{s['item_type']}` | ₹{s['price']}) — {s['author']}")
-                    st.text_area("कंटेंट जांचें:", s["full_content"][:600], height=90, key=f"apv_{s['id']}")
-                    b1, b2 = st.columns(2)
-                    if b1.button("✅ Live करें", key=f"as_{s['id']}", type="primary"):
-                        with db_session() as c: c.execute("UPDATE scripts SET status='approved' WHERE id=?", (int(s["id"]),))
-                        st.rerun()
-                    if b2.button("❌ Reject", key=f"rs_{s['id']}"):
-                        with db_session() as c: c.execute("UPDATE scripts SET status='rejected' WHERE id=?", (int(s["id"]),))
-                        st.rerun()
-        with at3:
-            if not pw: st.info("कोई पेंडिंग Wallet अनुरोध नहीं।")
-            for w in pw:
-                c1, c2 = st.columns([3, 1.2])
-                c1.write(f"**#{w['id']} {w['req_type'].upper()}** ₹{w['amount']} | {w['user_name']} | `{w['upi_or_utr']}`")
-                if c2.button("✅ Approve", key=f"aw_{w['id']}", type="primary"):
-                    with db_session() as c:
-                        c.execute("UPDATE wallet_requests SET status='approved' WHERE id=?", (int(w["id"]),))
-                        if w["req_type"] == "topup":
-                            c.execute("UPDATE sm_users SET wallet_balance=wallet_balance+? WHERE id=?", (int(w["amount"]), int(w["user_id"])))
-                            c.execute("INSERT INTO wallet_ledger (user_id,tx_type,amount,note,created_at) VALUES (?,'credit',?,?,?)", (int(w["user_id"]), int(w["amount"]), f"Wallet Top-up #{w['id']}", now_str()))
-                    st.rerun()
-        with at4:
-            with st.form("adm_s_f"):
-                nu, nc = st.text_input("Admin UPI*", ADM_UPI), st.number_input("Commission %", 0, 50, COMM_RATE)
-                rk, rs = st.text_input("Razorpay Key ID", RZP_ID), st.text_input("Razorpay Key Secret", "", type="password")
-                if st.form_submit_button("💾 Save", type="primary"):
-                    set_set("admin_upi", nu.strip()); set_set("commission_rate", str(int(nc))); set_set("razorpay_key_id", rk.strip())
-                    if rs.strip(): set_set("razorpay_key_secret", rs.strip())
-                    st.success("✅ Saved!"); st.rerun()
-# END OF app.py
+                                st.success("🎉 पेमेंट सफल! अब ऊपर पूर# END OF app.py
