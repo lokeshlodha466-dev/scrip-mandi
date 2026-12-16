@@ -1,5 +1,0 @@
-streamlit
-qrcode[pil]
-psycopg2-binary
-streamlit-cookies-controller
-python-docx
