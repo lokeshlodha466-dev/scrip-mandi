@@ -1,0 +1,8 @@
+streamlit[auth]
+Authlib
+httpx
+qrcode[pil]
+pillow
+psycopg2-binary
+streamlit-cookies-controller
+python-docx
