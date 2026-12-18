@@ -3,6 +3,7 @@ from datetime import datetime, timedelta
 import streamlit as st
 
 from sm_core import *
+from sm_core import _add_cols
 
 @st.cache_data(ttl=180, show_spinner=False)
 def get_all_settings() -> dict:
