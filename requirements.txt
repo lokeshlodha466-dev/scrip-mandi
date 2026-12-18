@@ -1,0 +1,7 @@
+streamlit
+Pillow
+pytz
+qrcode
+python-docx
+psycopg2-binary
+streamlit-cookies-controller
