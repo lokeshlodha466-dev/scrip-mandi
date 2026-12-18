@@ -1,0 +1,296 @@
+import base64, hashlib, hmac, html, io, os, re, secrets, sqlite3, time
+from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
+import streamlit as st
+
+try:
+    import qrcode
+    HAS_QR = True
+except ImportError:
+    HAS_QR = False
+
+try:
+    from PIL import Image, ImageOps
+    HAS_PIL = True
+except ImportError:
+    HAS_PIL = False
+
+try:
+    import psycopg2, psycopg2.extras
+    HAS_PG = True
+except ImportError:
+    HAS_PG = False
+
+try:
+    from streamlit_cookies_controller import CookieController
+    HAS_COOKIE = True
+except ImportError:
+    HAS_COOKIE = False
+
+try:
+    import docx
+    HAS_DOCX = True
+except ImportError:
+    HAS_DOCX = False
+
+DB_FILE = os.getenv("SCRIPT_MANDI_DB_PATH", "script_mandi_final.db")
+UPLOAD_DIR = os.getenv("SCRIPT_MANDI_UPLOAD_DIR", "uploads")
+PG_URL = os.getenv("DATABASE_URL", "").strip()
+try:
+    if "DATABASE_URL" in st.secrets and not PG_URL:
+        PG_URL = str(st.secrets["DATABASE_URL"]).strip()
+except Exception:
+    pass
+
+MAX_USERS_LIMIT, MAX_DOCX_BYTES, MAX_CONTENT_WORDS = 10000, 1024 * 1024, 50000
+MAX_COVER_BYTES, MAX_SCREENSHOT_BYTES = 50 * 1024, 80 * 1024
+MIN_DP_BYTES, MAX_DP_BYTES = 1024, 3 * 1024
+MAX_DAILY_POSTS, MAX_MONTHLY_EDITS = 3, 2
+COMM_RATE, MIN_WITHDRAW_AMT = 20, 200
+PAGE_READ_SECONDS, CHARS_PER_PAGE = 180, 1200
+IST_TZ = timezone(timedelta(hours=5, minutes=30))
+
+SUBJECTS = ["माइक्रो-ड्रामा", "रील्स व शॉर्ट्स", "यूट्यूब वीडियो", "कहानी / नॉवेल", "एजुकेशन / गाइड", "मोटिवेशन / बिजनेस", "सस्पेंस / थ्रिलर"]
+SCRIPT_SUBCATS = ["वीडियो स्क्रिप्ट", "ऑडियो स्क्रिप्ट", "माइक्रो-ड्रामा", "यूट्यूब वीडियो", "रील्स व शॉर्ट्स"]
+MENU_CATEGORIES = ["सभी आइटम", "सभी ई-बुक्स", "सभी स्क्रिप्ट्स", "वीडियो स्क्रिप्ट", "ऑडियो स्क्रिप्ट", "माइक्रो-ड्रामा", "यूट्यूब वीडियो", "रील्स व शॉर्ट्स", "कहानी / नॉवेल", "एजुकेशन / गाइड", "मोटिवेशन / बिजनेस", "सस्पेंस / थ्रिलर"]
+REJECT_REASONS = ["कॉपीराइट कंटेंट", "अधूरी जानकारी", "कवर फोटो सही नहीं है", "अन्य"]
+COVER_THEMES = {
+    "माइक्रो-ड्रामा": ("#FEF3C7", "#FDE68A", "#B45309"), "रील्स व शॉर्ट्स": ("#EDE9FE", "#DDD6FE", "#6D28D9"),
+    "यूट्यूब वीडियो": ("#E0F2FE", "#BAE6FD", "#0369A1"), "कहानी / नॉवेल": ("#DBEAFE", "#BFDBFE", "#1D4ED8"),
+    "एजुकेशन / गाइड": ("#D1FAE5", "#A7F3D0", "#047857"), "मोटिवेशन / बिजनेस": ("#FEF9C3", "#FEF08A", "#A16207"),
+    "सस्पेंस / थ्रिलर": ("#F1F5F9", "#E2E8F0", "#334155"),
+}
+
+now_ist = lambda: datetime.now(IST_TZ)
+now_str = lambda: now_ist().strftime("%d-%m-%Y %I:%M %p")
+today_str = lambda: now_ist().strftime("%d-%m-%Y")
+today_iso = lambda: now_ist().strftime("%Y-%m-%d")
+cur_month_str = lambda: now_ist().strftime("%Y-%m")
+clean_phone = lambda p: re.sub(r"\D", "", str(p or ""))[-10:] if len(re.sub(r"\D", "", str(p or ""))) >= 10 else ""
+is_pg = lambda: bool(HAS_PG and PG_URL.startswith(("postgres://", "postgresql://")))
+
+SVG_ICONS = {
+    "brand": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect x="6" y="10" width="52" height="44" rx="12" fill="#FFFFFF" stroke="#1F1F1F" stroke-width="3.2"/><path d="M18 22h20l6 6v16H18z" fill="#FEF3C7" stroke="#B45309" stroke-width="2.5"/><path d="M24 30h14M24 36h10" stroke="#1A73E8" stroke-width="3" stroke-linecap="round"/></svg>',
+    "crown": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path d="M8 46L12 18L24 30L32 12L40 30L52 18L56 46Z" fill="#F59E0B" stroke="#92400E" stroke-width="2.5" stroke-linejoin="round"/><rect x="10" y="48" width="44" height="7" rx="3" fill="#D97706" stroke="#92400E" stroke-width="2"/><circle cx="32" cy="11" r="4" fill="#1A73E8" stroke="#FFFFFF" stroke-width="1.5"/></svg>',
+    "bell": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path d="M32 10c-10 0-16 7-16 17v11l-5 7h42l-5-7V27c0-10-6-17-16-17z" fill="#FEF3C7" stroke="#1F1F1F" stroke-width="3.2" stroke-linejoin="round"/><path d="M25 48a7 7 0 0014 0" fill="none" stroke="#B45309" stroke-width="3.5" stroke-linecap="round"/><circle cx="32" cy="8" r="3" fill="#1F1F1F"/></svg>',
+    "ebook": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><path d="M12 12h18c4 0 6 2 6 6v34c-2-2-5-3-8-3H12z" fill="#EFF6FF" stroke="#1A73E8" stroke-width="3"/><path d="M52 12H34c-4 0-6 2-6 6v34c2-2 5-3 8-3h16z" fill="#FEF3C7" stroke="#B45309" stroke-width="3"/><path d="M18 23h9M18 31h9M38 23h8M38 31h8" stroke="#1F1F1F" stroke-width="2.5" stroke-linecap="round"/></svg>',
+    "script": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect x="10" y="20" width="44" height="32" rx="6" fill="#F8FAFC" stroke="#1F1F1F" stroke-width="3"/><path d="M10 20l4-10h36l4 10z" fill="#DBEAFE" stroke="#1A73E8" stroke-width="2.5"/><polygon points="27,29 27,43 40,36" fill="#D97706"/></svg>',
+    "wallet": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="16" width="48" height="34" rx="8" fill="#FEF3C7" stroke="#B45309" stroke-width="3"/><rect x="38" y="27" width="18" height="12" rx="4" fill="#1A73E8"/><circle cx="44" cy="33" r="2.5" fill="#FFFFFF"/></svg>',
+    "reports": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><rect x="8" y="10" width="48" height="44" rx="8" fill="#F8FAFC" stroke="#1F1F1F" stroke-width="3"/><rect x="17" y="34" width="7" height="12" rx="2" fill="#93C5FD"/><rect x="28" y="24" width="7" height="22" rx="2" fill="#1A73E8"/><rect x="39" y="17" width="7" height="29" rx="2" fill="#D97706"/></svg>',
+    "refer": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><circle cx="24" cy="24" r="9" fill="#1A73E8"/><path d="M10 48c0-8 6-13 14-13s14 5 14 13" fill="#DBEAFE" stroke="#1A73E8" stroke-width="3"/><circle cx="45" cy="22" r="7" fill="#F59E0B" stroke="#92400E" stroke-width="2"/><path d="M36 46c1-6 5-10 11-10s10 4 10 10" fill="none" stroke="#B45309" stroke-width="3" stroke-linecap="round"/></svg>',
+    "profile": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><circle cx="32" cy="32" r="26" fill="#F1F5F9" stroke="#1F1F1F" stroke-width="3"/><circle cx="32" cy="24" r="9" fill="#D97706"/><path d="M16 50c3-9 9-13 16-13s13 4 16 13" fill="#1A73E8"/></svg>',
+    "follow": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><circle cx="32" cy="32" r="25" fill="#EFF6FF" stroke="#1A73E8" stroke-width="3"/><path d="M32 46s-14-9-14-19a8 8 0 0114-5 8 8 0 0114 5c0 10-14 19-14 19z" fill="#F59E0B" stroke="#92400E" stroke-width="2"/></svg>',
+    "telegram": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><circle cx="32" cy="32" r="30" fill="#0284C7" stroke="#BAE6FD" stroke-width="3"/><path d="M47 19L15 31.5l10 3.6 3.8 11.9 5.9-6.1 9.5 7.1z" fill="#FFFFFF"/></svg>',
+    "instagram": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="ig2" x1="0" y1="1" x2="1" y2="0"><stop offset="0%" stop-color="#F59E0B"/><stop offset="50%" stop-color="#EC4899"/><stop offset="100%" stop-color="#6366F1"/></linearGradient></defs><circle cx="32" cy="32" r="30" fill="url(#ig2)" stroke="#FDE68A" stroke-width="3"/><rect x="17" y="17" width="30" height="30" rx="8" fill="none" stroke="#FFFFFF" stroke-width="3.2"/><circle cx="32" cy="32" r="7" fill="none" stroke="#FFFFFF" stroke-width="3.2"/><circle cx="41" cy="23" r="2.2" fill="#FFFFFF"/></svg>',
+    "facebook": '<svg viewBox="0 0 64 64" xmlns="http://www.w3.org/2000/svg"><circle cx="32" cy="32" r="30" fill="#1D4ED8" stroke="#BFDBFE" stroke-width="3"/><path d="M36 52V35h6l1-7h-7v-4c0-2 1-4 4-4h3v-6h-5c-6 0-9 4-9 10v4h-5v7h5v17z" fill="#FFFFFF"/></svg>',
+}
+
+@st.cache_data(show_spinner=False)
+def _svg_b64(name: str) -> str:
+    return base64.b64encode(SVG_ICONS.get(name, SVG_ICONS["brand"]).encode("utf-8")).decode("ascii")
+
+def svg_img_tag(name: str, size: int = 28) -> str:
+    return f'<img src="data:image/svg+xml;base64,{_svg_b64(name)}" width="{size}" height="{size}" style="vertical-align:middle;display:inline-block;"/>'
+
+def render_header_logo_html(page_label: str = "Script Mandi") -> str:
+    return f'<div style="display:flex;align-items:center;gap:8px;padding:2px 0;">{svg_img_tag("brand", 28)}<div style="line-height:1.1;"><div style="font-size:1.05rem;font-weight:800;color:#1F1F1F;">Script <span style="color:#B45309;">Mandi</span></div><div style="font-size:0.68rem;color:#5F6368;font-weight:600;">{html.escape(page_label)}</div></div></div>'
+
+def render_glossy_social_html(tg_url: str, ig_url: str, fb_url: str) -> str:
+    cards = []
+    for key, label, url in (("telegram", "Telegram", tg_url), ("instagram", "Instagram", ig_url), ("facebook", "Facebook", fb_url)):
+        clean_u = str(url or "").strip()
+        if clean_u and not clean_u.startswith(("http://", "https://")):
+            clean_u = "https://" + clean_u
+        href = html.escape(clean_u, quote=True) if clean_u else "#"
+        target = 'target="_blank" rel="noopener"' if clean_u else ""
+        cards.append(f'<a href="{href}" {target} style="flex:1 1 110px;text-decoration:none;background:#FFFFFF;border:1px solid #DADCE0;border-radius:16px;padding:0.9rem 0.5rem;text-align:center;box-shadow:0 4px 12px rgba(15,23,42,0.06);"><div style="margin-bottom:0.45rem;">{svg_img_tag(key, 56)}</div><div style="font-size:0.92rem;font-weight:800;color:#1F1F1F;">{label}</div><div style="font-size:0.74rem;font-weight:700;color:#B45309;margin-top:2px;">{"जुड़ें ➡️" if clean_u else "जल्द आ रहा है"}</div></a>')
+    return f'<div style="display:flex;gap:0.7rem;flex-wrap:wrap;margin:0.6rem 0 1rem 0;">{"".join(cards)}</div>'
+
+def rget(row, key: str, default=""):
+    if row is None:
+        return default
+    try:
+        val = row[key]
+        return default if val is None else val
+    except (KeyError, IndexError, TypeError):
+        return default
+
+def fmt_wallet(u) -> str:
+    rs, ps = int(rget(u, "wallet_balance", 0) or 0), int(rget(u, "wallet_paise", 0) or 0)
+    total = rs + (ps / 100.0)
+    return f"₹{int(total)}" if ps == 0 else f"₹{total:.2f}"
+
+def hash_pwd(pwd: str) -> str:
+    salt = os.urandom(16)
+    return f"pbkdf2${salt.hex()}${hashlib.pbkdf2_hmac('sha256', str(pwd).encode(), salt, 150_000).hex()}"
+
+def verify_pwd(pwd: str, stored: str) -> bool:
+    if not stored:
+        return False
+    if stored.startswith("pbkdf2$"):
+        try:
+            _, s, e = stored.split("$")
+            return hmac.compare_digest(hashlib.pbkdf2_hmac("sha256", str(pwd).encode(), bytes.fromhex(s), 150_000), bytes.fromhex(e))
+        except Exception:
+            return False
+    return hmac.compare_digest(hashlib.sha256(str(pwd).strip().encode()).hexdigest(), stored)
+
+class DualCur:
+    def __init__(self, cur, pg): self._c, self._pg, self.lastrowid, self.rowcount = cur, pg, None, 0
+    def execute(self, sql: str, params=()):
+        s = sql
+        if self._pg:
+            s = s.replace("INTEGER PRIMARY KEY AUTOINCREMENT", "SERIAL PRIMARY KEY").replace(" BLOB", " BYTEA")
+            out, sq = [], False
+            for ch in s:
+                if ch == "'": sq = not sq; out.append(ch)
+                elif ch == "%" and params: out.append("%%")
+                elif ch == "?" and not sq: out.append("%s")
+                else: out.append(ch)
+            s = "".join(out)
+            if s.lstrip().upper().startswith("INSERT OR IGNORE INTO "):
+                s = re.sub(r"^\s*INSERT\s+OR\s+IGNORE\s+INTO\s+", "INSERT INTO ", s, flags=re.I) + " ON CONFLICT DO NOTHING"
+        self._c.execute(s, params) if params else self._c.execute(s)
+        self.rowcount = self._c.rowcount
+        if not self._pg: self.lastrowid = self._c.lastrowid
+        return self
+    def fetchone(self): return self._c.fetchone()
+    def fetchall(self): return self._c.fetchall()
+
+class DualConn:
+    def __init__(self, raw, pg): self._r, self._pg = raw, pg
+    def execute(self, sql, params=()):
+        cur = self._r.cursor(cursor_factory=psycopg2.extras.RealDictCursor) if self._pg else self._r.cursor()
+        return DualCur(cur, self._pg).execute(sql, params)
+
+@contextmanager
+def db_session():
+    if is_pg(): raw = psycopg2.connect(PG_URL, connect_timeout=10); dc = DualConn(raw, True)
+    else: raw = sqlite3.connect(DB_FILE, check_same_thread=False, timeout=15); raw.row_factory = sqlite3.Row; dc = DualConn(raw, False)
+    try: yield dc; raw.commit()
+    except Exception: raw.rollback(); raise
+    finally: raw.close()
+
+def db_insert(c: DualConn, sql: str, params=()) -> int:
+    if c._pg: return int(c.execute(sql.rstrip(";") + " RETURNING id", params).fetchone()["id"])
+    return int(c.execute(sql, params).lastrowid)
+
+def _add_cols(c: DualConn, tbl: str, cols: list[tuple[str, str]]):
+    ex = {r["column_name"] for r in c.execute("SELECT column_name FROM information_schema.columns WHERE table_name=?", (tbl,)).fetchall()} if c._pg else {r["name"] for r in c.execute(f"PRAGMA table_info({tbl})").fetchall()}
+    for n, d in cols:
+        if n not in ex: c.execute(f"ALTER TABLE {tbl} ADD COLUMN {n} {d}")
+
+def _prepare_rgb(raw_bytes: bytes) -> Image.Image:
+    img = ImageOps.exif_transpose(Image.open(io.BytesIO(raw_bytes)))
+    if img.mode in ("RGBA", "LA", "P"):
+        bg = Image.new("RGB", img.size, (255, 255, 255)); rgba = img.convert("RGBA"); bg.paste(rgba, mask=rgba.split()[3]); return bg
+    return img.convert("RGB")
+
+def compress_image_b64(raw_bytes: bytes, max_bytes: int, max_dim: tuple[int, int] = (600, 800)) -> str:
+    img = _prepare_rgb(raw_bytes); img.thumbnail(max_dim); best = None
+    for _ in range(5):
+        for q in (82, 70, 58, 46, 35, 25, 18):
+            buf = io.BytesIO(); img.save(buf, format="JPEG", quality=q, optimize=True); data = buf.getvalue(); best = data
+            if len(data) <= max_bytes: return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+        img = img.resize((max(100, int(img.width * 0.75)), max(120, int(img.height * 0.75))))
+    return "data:image/jpeg;base64," + base64.b64encode(best).decode("ascii")
+
+compress_cover_b64 = lambda raw_bytes, max_bytes=MAX_COVER_BYTES: compress_image_b64(raw_bytes, max_bytes=max_bytes, max_dim=(600, 800))
+compress_screenshot_b64 = lambda raw_bytes, max_bytes=MAX_SCREENSHOT_BYTES: compress_image_b64(raw_bytes, max_bytes=max_bytes, max_dim=(900, 1200))
+
+def compress_dp_1_to_3kb(raw_bytes: bytes) -> str:
+    base_img, best_under_3k = _prepare_rgb(raw_bytes), None
+    for side in (96, 84, 72, 64, 56, 48, 40, 120, 144):
+        sq = ImageOps.fit(base_img, (side, side))
+        for q in (82, 70, 58, 46, 36, 26, 18, 12, 92):
+            buf = io.BytesIO(); sq.save(buf, format="JPEG", quality=q, optimize=True); data = buf.getvalue()
+            if MIN_DP_BYTES <= len(data) <= MAX_DP_BYTES: return "data:image/jpeg;base64," + base64.b64encode(data).decode("ascii")
+            if len(data) <= MAX_DP_BYTES and (best_under_3k is None or len(data) > len(best_under_3k)): best_under_3k = data
+    if best_under_3k is None:
+        buf = io.BytesIO(); ImageOps.fit(base_img, (32, 32)).save(buf, format="JPEG", quality=10, optimize=True); best_under_3k = buf.getvalue()[:MAX_DP_BYTES]
+    return "data:image/jpeg;base64," + base64.b64encode(best_under_3k).decode("ascii")
+
+def extract_docx_text(raw_bytes: bytes) -> str:
+    doc = docx.Document(io.BytesIO(raw_bytes))
+    parts = [p.text.strip() for p in doc.paragraphs if p.text.strip()]
+    for tbl in doc.tables:
+        for row in tbl.rows:
+            rt = " | ".join(c.text.strip() for c in row.cells if c.text.strip())
+            if rt: parts.append(rt)
+    return "\n\n".join(parts)
+
+APP_CSS = """<style>
+#MainMenu, footer, [data-testid="stToolbar"] { display: none !important; }
+[data-testid="stHeader"] { background: #FFFFFF !important; border-bottom: 1px solid #F1F3F4 !important; }
+.stApp, [data-testid="stAppViewContainer"], [data-testid="stMain"] { background-color: #FFFFFF !important; color: #1F1F1F !important; }
+.block-container { max-width: 720px !important; padding: 0.4rem 0.85rem 6rem 0.85rem !important; }
+.stApp h1, .stApp h2, .stApp h3, .stApp h4, .stApp p, .stApp li { color: #1F1F1F !important; }
+[data-testid="stWidgetLabel"], [data-testid="stWidgetLabel"] p, label, label p { color: #1F1F1F !important; font-weight: 600 !important; }
+[data-testid="stCaptionContainer"], [data-testid="stCaptionContainer"] p, .stCaption, small { color: #5F6368 !important; opacity: 1 !important; }
+[data-testid="stSidebar"], [data-testid="stSidebarContent"] { background-color: #FFFFFF !important; border-right: 1px solid #E0E2E7 !important; color: #1F1F1F !important; }
+[data-testid="stSidebar"] hr { border-color: #E5E7EB !important; margin: 0.45rem 0 !important; }
+.sb-sec-lbl { font-size: 0.72rem; font-weight: 700; letter-spacing: 0.06em; color: #5F6368; margin: 0.55rem 0 0.25rem 0.25rem; text-transform: uppercase; }
+.sb-promo-card { background: linear-gradient(135deg, #FFFFFF, #F8FAFC); border: 1.5px solid #A8C7FA; border-radius: 16px; padding: 0.75rem 0.85rem; margin: 0.5rem 0; box-shadow: 0 2px 10px rgba(26,115,232,0.08); }
+[data-testid="stSidebar"] div.stButton > button { justify-content: flex-start !important; text-align: left !important; border-radius: 22px !important; padding: 0.38rem 0.8rem !important; font-size: 0.86rem !important; }
+[data-testid="stSidebar"] div.stButton > button[kind="secondary"] { background: transparent !important; border: none !important; color: #1F1F1F !important; }
+[data-testid="stSidebar"] div.stButton > button[kind="secondary"]:hover { background: #F1F3F4 !important; }
+[data-testid="stSidebar"] div.stButton > button[kind="primary"] { background: #FEF3C7 !important; color: #92400E !important; border: 1px solid #F59E0B !important; font-weight: 700 !important; }
+input, textarea, [data-baseweb="input"], [data-baseweb="input"] > div, [data-baseweb="textarea"], [data-baseweb="textarea"] > div, [data-baseweb="select"] > div { background-color: #F8FAFC !important; color: #1F1F1F !important; border-color: #DADCE0 !important; border-radius: 12px !important; }
+[data-baseweb="select"] span, [data-baseweb="select"] div, [data-baseweb="select"] input, [data-baseweb="select"] svg { color: #1F1F1F !important; fill: #1F1F1F !important; }
+input::placeholder, textarea::placeholder { color: #5F6368 !important; opacity: 1 !important; }
+[data-baseweb="popover"], [data-baseweb="menu"], ul[role="listbox"] { background-color: #FFFFFF !important; border: 1px solid #DADCE0 !important; }
+li[role="option"] { background-color: #FFFFFF !important; color: #1F1F1F !important; }
+li[role="option"]:hover, li[role="option"][aria-selected="true"] { background-color: #EFF6FF !important; color: #1A73E8 !important; }
+button[data-baseweb="tab"], button[data-baseweb="tab"] p { color: #5F6368 !important; font-weight: 600 !important; }
+button[data-baseweb="tab"][aria-selected="true"], button[data-baseweb="tab"][aria-selected="true"] p { color: #B45309 !important; font-weight: 800 !important; }
+[data-testid="stExpander"] { background-color: #F8FAFC !important; border: 1px solid #E0E2E7 !important; border-radius: 12px !important; }
+[data-testid="stAlert"], [data-testid="stAlertContainer"], div[role="alert"], div[role="alert"] > div { background-color: #FFFBEB !important; border-color: #F59E0B !important; color: #1F1F1F !important; border-radius: 12px !important; }
+[data-testid="stAlert"] p, [data-testid="stAlert"] span, div[role="alert"] p, div[role="alert"] span { color: #1F1F1F !important; }
+[data-testid="stAlert"] strong, [data-testid="stAlert"] b, div[role="alert"] strong { color: #B45309 !important; }
+[data-testid="stAlert"] svg, div[role="alert"] svg { fill: #B45309 !important; color: #B45309 !important; }
+[data-testid="stFileUploaderDropzone"] { background-color: #F8FAFC !important; border: 1.5px dashed #B45309 !important; border-radius: 12px !important; }
+[data-testid="stFileUploaderDropzone"] * { color: #1F1F1F !important; }
+[data-testid="stFileUploaderDropzone"] button { background-color: #1A73E8 !important; color: #FFFFFF !important; border: none !important; border-radius: 18px !important; font-weight: 600 !important; }
+[data-testid="stFileUploaderDropzoneInstructions"] small { display: none !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) { display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important; align-items: center !important; gap: 0.35rem !important; background: #FFFFFF !important; border-bottom: 1px solid #E5E7EB !important; padding: 0.25rem 0 0.45rem 0 !important; margin-bottom: 0.5rem !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) > [data-testid="stColumn"] { min-width: 0 !important; width: auto !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) > [data-testid="stColumn"]:nth-child(1) { flex: 1 1 auto !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) > [data-testid="stColumn"]:nth-child(2) { flex: 0 0 46px !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) > [data-testid="stColumn"]:nth-child(3) { flex: 0 0 48px !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) > [data-testid="stColumn"]:nth-child(4) { flex: 0 0 auto !important; max-width: 140px !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-top_bell_btn"]) button { padding: 0.26rem 0.55rem !important; min-height: 2.1rem !important; font-size: 0.84rem !important; background: #F1F3F4 !important; border: 1px solid #DADCE0 !important; color: #1F1F1F !important; border-radius: 18px !important; }
+.sm-logo-banner { display:flex; align-items:center; gap:12px; background:#F8FAFC; border:1px solid #E0E2E7; border-left:4px solid #D97706; border-radius:14px; padding:0.75rem 1rem; margin-bottom:0.75rem; }
+.sm-yt-card { display: flex; flex-direction: row; align-items: center; gap: 11px; background: #FFFFFF; border: 1px solid #E0E2E7; border-left: 4px solid #D97706; border-radius: 14px; padding: 9px 11px; margin-bottom: 5px; box-shadow: 0 2px 8px rgba(15,23,42,0.04); }
+.sm-yt-thumb { flex: 0 0 108px; width: 108px; height: 72px; }
+.sm-yt-meta { flex: 1; min-width: 0; display: flex; flex-direction: column; justify-content: center; }
+.sm-yt-title { font-size: 0.94rem; font-weight: 700; color: #1F1F1F; line-height: 1.25; display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; }
+.sm-yt-sub { font-size: 0.74rem; color: #B45309; font-weight: 600; margin-top: 3px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.sm-yt-price { font-size: 0.88rem; font-weight: 800; color: #1A73E8; margin-top: 3px; }
+.sm-yt-unlock { color: #5F6368; font-weight: 500; font-size: 0.72rem; }
+.sm-subfree-badge { display: inline-block; background: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; border-radius: 6px; padding: 0.06rem 0.4rem; font-size: 0.66rem; font-weight: 700; margin-left: 0.35rem; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-cardact_"]) { display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important; gap: 0.35rem !important; margin-bottom: 0.65rem !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-cardact_"]) > [data-testid="stColumn"] { width: auto !important; min-width: 0 !important; flex: 1 1 auto !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-cardact_"]) > [data-testid="stColumn"]:has([class*="st-key-cardact_dot_"]) { flex: 0 0 42px !important; width: 42px !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-cardact_"]) button { padding: 0.24rem 0.45rem !important; min-height: 2rem !important; font-size: 0.78rem !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-bnav_"]) { position: fixed !important; bottom: 0 !important; left: 50% !important; transform: translateX(-50%) !important; width: 100% !important; max-width: 720px !important; z-index: 9998 !important; background: rgba(255,255,255,0.97) !important; border-top: 1px solid #E0E2E7 !important; padding: 0.42rem 122px 0.5rem 0.65rem !important; display: flex !important; flex-direction: row !important; flex-wrap: nowrap !important; align-items: center !important; justify-content: flex-start !important; gap: 0.45rem !important; box-shadow: 0 -4px 16px rgba(15,23,42,0.06) !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-bnav_"]) > [data-testid="stColumn"] { width: auto !important; min-width: 0 !important; flex: 1 1 auto !important; display: flex; justify-content: center; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-bnav_"]) > [data-testid="stColumn"]:nth-child(2) { flex: 0 0 60px !important; }
+[data-testid="stHorizontalBlock"]:has([class*="st-key-bnav_"]) button { min-height: 2.25rem !important; font-size: 0.8rem !important; border-radius: 18px !important; }
+[class*="st-key-bnav_create"] button { background: #1A73E8 !important; color: #FFFFFF !important; border: 2px solid #F59E0B !important; border-radius: 50% !important; width: 50px !important; height: 50px !important; min-height: 50px !important; padding: 0 !important; font-size: 1.55rem !important; font-weight: 800 !important; margin-top: -14px !important; box-shadow: 0 4px 14px rgba(26,115,232,0.35) !important; }
+.sm-wallet-box, .sm-author-box { background: #F8FAFC; border: 1px solid #DADCE0; border-left: 4px solid #D97706; border-radius: 14px; padding: 0.95rem 1.05rem; margin-bottom: 0.85rem; }
+.sm-reader-box { background: #FFFFFF; border: 1px solid #DADCE0; border-radius: 12px; padding: 1rem 1.05rem; line-height: 1.75; font-size: 1rem; color: #1F1F1F; white-space: pre-wrap; margin: 0.5rem 0; }
+.sm-kpi-grid { display: flex; gap: 0.6rem; flex-wrap: wrap; margin: 0.6rem 0 1rem 0; }
+.sm-kpi-card { flex: 1 1 140px; background: #F8FAFC; border: 1px solid #DADCE0; border-radius: 12px; padding: 0.85rem 0.9rem; text-align: center; }
+.sm-kpi-lbl { font-size: 0.78rem; color: #B45309; font-weight: 700; margin-bottom: 0.2rem; }
+.sm-kpi-val { font-size: 1.45rem; color: #1F1F1F; font-weight: 800; }
+.sm-table-wrap { overflow-x: auto; border: 1px solid #DADCE0; border-radius: 10px; margin-top: 0.5rem; }
+.sm-table { width: 100%; border-collapse: collapse; background: #FFFFFF; font-size: 0.82rem; }
+.sm-table th { background: #F8FAFC; color: #B45309; padding: 0.55rem 0.45rem; text-align: left; border-bottom: 1.5px solid #DADCE0; white-space: nowrap; }
+.sm-table td { color: #1F1F1F; padding: 0.5rem 0.45rem; border-bottom: 1px solid #F1F3F4; }
+.sm-badge { display: inline-block; padding: 0.16rem 0.55rem; border-radius: 6px; font-size: 0.75rem; font-weight: 700; background: #EFF6FF; color: #1A73E8; border: 1px solid #BFDBFE; margin-right: 0.35rem; }
+.sm-badge-dark { background: #FEF3C7; color: #92400E; border: 1px solid #F59E0B; }
+.sm-badge-live { background: #D1FAE5; color: #065F46; border: 1px solid #10B981; }
+div.stButton > button[kind="primary"], div[data-testid="stFormSubmitButton"] > button { background-color: #1A73E8 !important; color: #FFFFFF !important; border: none !important; border-radius: 20px !important; font-weight: 700 !important; }
+div.stButton > button[kind="secondary"], [data-testid="stDownloadButton"] > button { background-color: #F1F3F4 !important; color: #1F1F1F !important; border: 1px solid #DADCE0 !important; border-radius: 20px !important; font-weight: 600 !important; }
+div.stButton > button:disabled { opacity: 0.45 !important; cursor: not-allowed !important; }
+</style>"""
